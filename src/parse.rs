@@ -9,81 +9,90 @@ pub const PREFAB: [(char, &str); 3] = [
     ('s', " \t\n"),
 ];
 
-pub fn or_in_root(text: &str) -> Vec<usize> {
+pub const fn next_or_in_root(text: &str) -> Option<usize> {
     let mut inside: usize = 0;
     let mut escaped = false;
     let mut big_escaped = false;
-    text.chars()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            if c == '\\' || escaped {
-                escaped = !escaped;
-                None
-            } else if !big_escaped && c == '(' {
-                inside += 1;
-                None
-            } else if !big_escaped && c == ')' {
-                assert_ne!(inside, 0);
-                inside -= 1;
-                None
-            } else if c == '[' {
-                big_escaped = true;
-                inside += 1;
-                None
-            } else if c == ']' {
-                big_escaped = false;
-                assert_ne!(inside, 0);
-                inside -= 1;
-                None
-            } else {
-                (inside == 0 && c == '|').then_some(i)
-            }
-        })
-        .collect()
-}
-
-pub fn get_end_of_group(text: &str) -> Option<usize> {
-    let mut inside: usize = 0;
-    let mut escaped = false;
-    let mut big_escaped = false;
-    for (i, c) in text.chars().enumerate() {
-        if c == '\\' || escaped {
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..=i] == *"\\" || escaped {
             escaped = !escaped;
-        } else if !big_escaped && c == '(' {
+        } else if !big_escaped && text[i..=i] == *"(" {
             inside += 1;
-        } else if !big_escaped && c == ')' {
-            assert_ne!(inside, 0);
-            inside -= 1;
+        } else if !big_escaped && text[i..=i] == *")" {
             if inside == 0 {
-                return Some(i);
+                return None;
             }
-        } else if c == '[' {
+            inside -= 1;
+        } else if text[i..=i] == *"[" {
             big_escaped = true;
             inside += 1;
-        } else if c == ']' {
+        } else if text[i..=i] == *"]" {
             big_escaped = false;
-            assert_ne!(inside, 0);
+            if inside == 0 {
+                return None;
+            }
             inside -= 1;
+        } else if inside == 0 && text[i..=i] == *"|" {
+            return Some(i);
         }
+        i += 1;
     }
     None
 }
 
-pub fn get_end_of_any(text: &str) -> Option<usize> {
+pub const fn get_end_of_group(text: &str) -> Option<usize> {
     let mut inside: usize = 0;
     let mut escaped = false;
-    for (i, c) in text.chars().enumerate() {
-        if c == '\\' || escaped {
+    let mut big_escaped = false;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..=i] == *"\\" || escaped {
             escaped = !escaped;
-        } else if c == '[' {
+        } else if !big_escaped && text[i..=i] == *"(" {
             inside += 1;
-        } else if c == ']' {
-            assert_ne!(inside, 0);
+        } else if !big_escaped && text[i..=i] == *")" {
+            if inside == 0 {
+                return None;
+            }
+            inside -= 1;
+            if inside == 0 {
+                return Some(i);
+            }
+        } else if text[i..=i] == *"[" {
+            big_escaped = true;
+            inside += 1;
+        } else if text[i..=i] == *"]" {
+            big_escaped = false;
+            if inside == 0 {
+                return None;
+            }
+            inside -= 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub const fn get_end_of_any(text: &str) -> Option<usize> {
+    let mut inside: usize = 0;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..=i] == *"\\" || escaped {
+            escaped = !escaped;
+        } else if text[i..=i] == *"[" {
+            inside += 1;
+        } else if text[i..=i] == *"]" {
+            if inside == 0 {
+                return None;
+            }
             inside -= 1;
             if inside == 0 {
                 return Some(i);
             }
         }
+        i += 1;
     }
     None
 }

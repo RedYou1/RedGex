@@ -5,21 +5,19 @@ use crate::*;
 #[test]
 fn or_in_root1() {
     assert_eq!(
-        Vec::<usize>::new(),
-        parse::or_in_root("(awed|dwaevsr)[awdef|adefsrvr]a")
+        None,
+        parse::next_or_in_root("(awed|dwaevsr)[awdef|adefsrvr]a")
     );
     assert_eq!(
-        Vec::<usize>::new(),
-        parse::or_in_root("(awed|dwaevsr)[awdef|adefsrvr]\\|a")
+        None,
+        parse::next_or_in_root("(awed|dwaevsr)[awdef|adefsrvr]\\|a")
     );
-    assert_eq!(
-        vec![30],
-        parse::or_in_root("(awed|dwaevsr)[awdef|adefsrvr]|a")
-    );
-    assert_eq!(
-        vec![14, 31],
-        parse::or_in_root("(awed|dwaevsr)|[awdef|adefsrvr]|a")
-    );
+    let t = "(awed|dwaevsr)[awdef|adefsrvr]|a";
+    assert_eq!(Some(30), parse::next_or_in_root(t));
+    assert_eq!(None, parse::next_or_in_root(&t[31..]));
+    let t = "(awed|dwaevsr)|[awdef|adefsrvr]|a";
+    assert_eq!(Some(14), parse::next_or_in_root(t));
+    assert_eq!(Some(16), parse::next_or_in_root(&t[15..]));
 }
 
 #[test]

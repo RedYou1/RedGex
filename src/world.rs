@@ -4,9 +4,12 @@ use std::{
     rc::Rc,
 };
 
-use crate::{RedGex, parse::{
-    PREFAB, expand_any, get_end_of_any, get_end_of_group, get_end_of_static, or_in_root,
-}};
+use crate::{
+    RedGex,
+    parse::{
+        PREFAB, expand_any, get_end_of_any, get_end_of_group, get_end_of_static, next_or_in_root,
+    },
+};
 
 #[derive(Debug)]
 enum Check {
@@ -233,27 +236,22 @@ impl World {
         )
     }
 
-    fn leafs(nodes: &Vec<Node>, of: usize) -> Vec<usize> {
-        let current = &nodes[of];
-        if current.nexts.is_empty() {
-            vec![of]
+    fn push_to_leafs(nodes: &mut [Node], of: usize, id_to_add: usize) {
+        if of == id_to_add {
+        } else if nodes[of].nexts.is_empty() {
+            nodes[of].nexts.push(id_to_add);
         } else {
-            let mut r = Vec::new();
-            for t in current
-                .nexts
-                .iter()
-                .flat_map(|next| Self::leafs(nodes, *next))
-            {
-                if !r.contains(&t) {
-                    r.push(t);
-                }
+            let nexts = nodes[of].nexts.clone();
+            let mut i = 0;
+            while i < nexts.len() {
+                World::push_to_leafs(nodes, nexts[i], id_to_add);
+                i += 1;
             }
-            r
         }
     }
 
     pub fn sub_construct(
-        pattern: &str,
+        mut pattern: &str,
         nodes: &mut Vec<Node>,
         groups: &mut Vec<usize>,
         sames: &mut usize,
@@ -272,10 +270,9 @@ impl World {
             }
             return;
         }
-        let ors = or_in_root(pattern);
-        if !ors.is_empty() {
+        if let Some(or) = next_or_in_root(pattern) {
             Self::sub_construct(
-                &pattern[..*ors.first().unwrap()],
+                &pattern[..or],
                 nodes,
                 groups,
                 sames,
@@ -283,9 +280,10 @@ impl World {
                 parent_push,
                 push_end,
             );
-            for window in ors.windows(2) {
+            pattern = &pattern[(or + 1)..];
+            while let Some(or) = next_or_in_root(pattern) {
                 Self::sub_construct(
-                    &pattern[(window[0] + 1)..window[1]],
+                    &pattern[..or],
                     nodes,
                     groups,
                     sames,
@@ -293,9 +291,10 @@ impl World {
                     parent_push,
                     push_end,
                 );
+                pattern = &pattern[(or + 1)..];
             }
             Self::sub_construct(
-                &pattern[(*ors.last().unwrap() + 1)..],
+                pattern,
                 nodes,
                 groups,
                 sames,
@@ -306,9 +305,9 @@ impl World {
             return;
         }
 
-        match &pattern.chars().collect::<Vec<char>>()[..] {
-            ['(', '?', ..] => panic!("none capturing group not supported."),
-            ['(', ..] => {
+        match pattern.as_bytes() {
+            [b'(', b'?', ..] => panic!("none capturing group not supported."),
+            [b'(', ..] => {
                 let end =
                     get_end_of_group(pattern).expect("pattern not valide. end of group not found.");
                 let gid = groups.len();
@@ -334,12 +333,10 @@ impl World {
                     parents,
                     push_end,
                 );
-                for next in Self::leafs(nodes, id) {
-                    nodes[next].nexts.push(end_id);
-                }
+                Self::push_to_leafs(nodes, id, end_id);
                 parent_push(nodes, id);
             }
-            ['[', '^', ..] => {
+            [b'[', b'^', ..] => {
                 let end =
                     get_end_of_any(pattern).expect("pattern not valide. end of any not found.");
 
@@ -356,7 +353,7 @@ impl World {
                     ),
                 );
             }
-            ['[', ..] => {
+            [b'[', ..] => {
                 let end =
                     get_end_of_any(pattern).expect("pattern not valide. end of any not found.");
 
@@ -373,7 +370,7 @@ impl World {
                     ),
                 )
             }
-            ['.', ..] => parent_push(
+            [b'.', ..] => parent_push(
                 nodes,
                 Node::create(
                     Check::NoneOf(Rc::from("")),
@@ -385,7 +382,7 @@ impl World {
                     push_end,
                 ),
             ),
-            ['?', ..] => {
+            [b'?', ..] => {
                 if let Check::MultipleOf(_, _, _, big_first) =
                     &mut nodes[*parents.last().unwrap()].check
                 {
@@ -417,7 +414,7 @@ impl World {
                     parent_push(nodes, r)
                 }
             }
-            ['*', ..] => {
+            [b'*', ..] => {
                 let ggp = *parents.iter().nth_back(1).unwrap();
                 let same = *sames;
                 *sames += 1;
@@ -433,7 +430,7 @@ impl World {
                 nodes[ggp].nexts.push(r);
                 parent_push(nodes, r)
             }
-            ['+', ..] => {
+            [b'+', ..] => {
                 let same = *sames;
                 *sames += 1;
                 let r = Node::create(
@@ -447,7 +444,7 @@ impl World {
                 );
                 parent_push(nodes, r)
             }
-            ['^', ..] => parent_push(
+            [b'^', ..] => parent_push(
                 nodes,
                 Node::create(
                     Check::Start(),
@@ -459,7 +456,7 @@ impl World {
                     push_end,
                 ),
             ),
-            ['$', ..] => parent_push(
+            [b'$', ..] => parent_push(
                 nodes,
                 Node::create(
                     Check::End(true),
@@ -471,15 +468,16 @@ impl World {
                     push_end,
                 ),
             ),
-            ['\\', c, ..] if !".*+?(){}[]|^$\\".contains(*c) => {
+            [b'\\', c, ..] if !".*+?(){}[]|^$\\".as_bytes().contains(c) => {
+                let c = pattern.chars().nth(1).unwrap();
                 if let Some(s) = PREFAB
                     .iter()
-                    .find_map(|&(p, s)| p.eq_ignore_ascii_case(c).then_some(s))
+                    .find_map(|&(p, s)| p.eq_ignore_ascii_case(&c).then_some(s))
                 {
                     parent_push(
                         nodes,
                         Node::create(
-                            if c.to_ascii_lowercase() == *c {
+                            if c.to_ascii_lowercase() == c {
                                 Check::AnyOf(Rc::from(s))
                             } else {
                                 Check::NoneOf(Rc::from(s))
@@ -515,10 +513,10 @@ impl World {
                         ),
                     )
                 } else {
-                    panic!("escape '{}' not supported.", *c);
+                    panic!("escape '{c}' not supported.");
                 }
             }
-            ['{', ..] => {
+            [b'{', ..] => {
                 let end = pattern.find("}").unwrap();
                 let inner = &pattern[1..end];
                 if inner.contains(',') {

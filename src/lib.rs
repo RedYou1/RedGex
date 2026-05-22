@@ -1,5 +1,8 @@
 #![feature(yield_expr)]
 #![feature(gen_blocks)]
+#![feature(const_cmp)]
+#![feature(const_trait_impl)]
+#![feature(const_index)]
 
 mod parse;
 #[cfg(test)]
