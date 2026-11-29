@@ -45,6 +45,7 @@ fn expand_any1() {
     assert_eq!(Rc::from("a"), parse::expand_any("a"));
     assert_eq!(Rc::from(parse::PREFAB[0].1), parse::expand_any("\\w"));
     assert_eq!(Rc::from("a|bghijkl"), parse::expand_any("a|bg-l"));
+    assert_eq!(Rc::from("0123"), parse::expand_any("0-3"));
     assert_eq!(
         Rc::from("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-. /="),
         parse::expand_any(r"\w\-. /=")
@@ -120,6 +121,14 @@ fn matchs2() {
 }
 
 #[test]
+fn dot_matching_respects_dot_all() {
+    assert!(!RedGex::new("^.$").matches_at("\n", 0));
+    assert!(RedGex::new_with_flags("^.$", "s").matches_at("\n", 0));
+    assert!(!RedGex::new("^[^]$").matches_at("\n", 0));
+    assert!(RedGex::new_with_flags("^[^]$", "s").matches_at("\n", 0));
+}
+
+#[test]
 fn non_capturing_groups_preserve_capture_indexes() {
     assert_eq!(
         Some(vec!["bcc", "c"]),
@@ -174,9 +183,11 @@ fn accepts_web_sentry_stack_regular_expression() {
         "i",
     );
 
-    assert!(regex
-        .first_match("TypeError: bad @https://example.test/app.js:12:34")
-        .is_some());
+    assert!(
+        regex
+            .first_match("TypeError: bad @https://example.test/app.js:12:34")
+            .is_some()
+    );
 }
 
 #[test]
@@ -188,17 +199,13 @@ fn javascript_web_regex_primitives_match() {
     );
     assert_eq!(
         Some(vec![";moz-banner-pencil="]),
-        RedGex::new(r"(?:^|;\s*)moz-banner-pencil\s*\=")
-            .first_match(";moz-banner-pencil=")
+        RedGex::new(r"(?:^|;\s*)moz-banner-pencil\s*\=").first_match(";moz-banner-pencil=")
     );
     assert_eq!(
         Some(vec!["Mozilla", "Mozilla"]),
         RedGex::new(r"^\??(.*)").first_match("Mozilla")
     );
-    assert_eq!(
-        Some(vec!["", ""]),
-        RedGex::new(r"^\??(.*)").first_match("")
-    );
+    assert_eq!(Some(vec!["", ""]), RedGex::new(r"^\??(.*)").first_match(""));
     assert_eq!(
         Some(vec!["ab@", "a"]),
         RedGex::new(r"^(a)(?:b)@$").first_match("ab@")

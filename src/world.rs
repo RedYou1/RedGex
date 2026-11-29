@@ -61,33 +61,6 @@ impl Node {
         );
         id
     }
-
-    fn create_dont_append_parent(
-        check: Check,
-        pattern: &str,
-        nodes: &mut Vec<Node>,
-        groups: &mut Vec<usize>,
-        sames: &mut usize,
-        mut parents: Vec<usize>,
-        push_end: bool,
-    ) -> usize {
-        let id = nodes.len();
-        nodes.push(Node {
-            check,
-            nexts: Vec::new(),
-        });
-        parents.push(id);
-        World::sub_construct(
-            pattern,
-            nodes,
-            groups,
-            sames,
-            parents,
-            &mut |nodes, elem| unsafe { nodes.as_mut_unchecked()[id].nexts.insert(0, elem) },
-            push_end,
-        );
-        id
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -155,16 +128,16 @@ impl World {
 
     pub gen fn all_matchs<'a>(redgex: &RedGex, text: &'a str) -> Vec<&'a str> {
         let mut futures = VecDeque::new();
-        let mut i = 0;
+        let mut start_index = 0;
 
         let mut res = Vec::new();
         loop {
             let current = if let Some(current) = futures.pop_front() {
                 current
-            } else if i <= text.len() {
+            } else if start_index <= text.len() {
                 let mut w: World = redgex.into();
-                w.current_idx = i;
-                i += 1;
+                w.current_idx = start_index;
+                start_index += 1;
                 w
             } else {
                 break;
@@ -194,20 +167,24 @@ impl World {
             }
 
             if let Some(nexts) = current.next(text) {
-                let mut i = 0;
+                let mut insertion_index = 0;
                 for next in nexts {
                     if next.current_node.is_some() {
-                        futures.insert(i, next);
-                        i += 1;
+                        futures.insert(insertion_index, next);
+                        insertion_index += 1;
                     }
                 }
             }
         }
     }
 
-    fn next(mut self, text: &str) -> Option<Vec<Self>> {
-        let current_node = &self.nodes[self.current_node.unwrap()];
-        if !match &current_node.check {
+    fn char_at(text: &str, index: usize) -> Option<char> {
+        text.get(index..)
+            .and_then(|remaining| remaining.chars().next())
+    }
+
+    fn matches_check(&self, check: &Check, text: &str) -> bool {
+        match check {
             Check::Start() => {
                 self.current_idx == 0
                     || (self.multiline
@@ -215,8 +192,7 @@ impl World {
                         && text[..self.current_idx].ends_with('\n'))
             }
             Check::End(end) => {
-                !end
-                    || self.current_idx == text.len()
+                !end || self.current_idx == text.len()
                     || (self.multiline
                         && text
                             .get(self.current_idx..)
@@ -224,50 +200,38 @@ impl World {
             }
             Check::StartGroup(_) => true,
             Check::LookAhead(assertion) => assertion.matches_at(text, self.current_idx),
-            Check::Dot => text
-                .get(self.current_idx..)
-                .and_then(|remaining| remaining.chars().next())
-                .is_some_and(|character| {
-                    self.dot_all || !matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-                }),
+            Check::Dot => Self::char_at(text, self.current_idx).is_some_and(|character| {
+                self.dot_all || !matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+            }),
             Check::EndGroup(id, _) => id.is_none_or(|id| self.register_group[id].is_some()),
-            Check::Static(check) => {
-                text.get(self.current_idx..)
-                    .and_then(|remaining| remaining.get(..check.len()))
-                    .is_some_and(|actual| {
-                        if self.ignore_case {
-                            actual.eq_ignore_ascii_case(check)
-                        } else {
-                            actual == check.as_ref()
-                        }
-                    })
-            }
-            Check::AnyOf(poss) => {
-                text.get(self.current_idx..)
-                    .and_then(|remaining| remaining.chars().next())
-                    .is_some_and(|character| {
-                        poss.chars().any(|candidate| {
-                            if self.ignore_case {
-                                candidate.eq_ignore_ascii_case(&character)
-                            } else {
-                                candidate == character
-                            }
-                        })
-                    })
-            }
-            Check::NoneOf(poss) => {
-                text.get(self.current_idx..)
-                    .and_then(|remaining| remaining.chars().next())
-                    .is_some_and(|character| {
-                        !poss.chars().any(|candidate| {
-                            if self.ignore_case {
-                                candidate.eq_ignore_ascii_case(&character)
-                            } else {
-                                candidate == character
-                            }
-                        })
-                    })
-            }
+            Check::Static(check) => text
+                .get(self.current_idx..)
+                .and_then(|remaining| remaining.get(..check.len()))
+                .is_some_and(|actual| {
+                    if self.ignore_case {
+                        actual.eq_ignore_ascii_case(check)
+                    } else {
+                        actual == check.as_ref()
+                    }
+                }),
+            Check::AnyOf(poss) => Self::char_at(text, self.current_idx).is_some_and(|character| {
+                poss.chars().any(|candidate| {
+                    if self.ignore_case {
+                        candidate.eq_ignore_ascii_case(&character)
+                    } else {
+                        candidate == character
+                    }
+                })
+            }),
+            Check::NoneOf(poss) => Self::char_at(text, self.current_idx).is_some_and(|character| {
+                !poss.chars().any(|candidate| {
+                    if self.ignore_case {
+                        candidate.eq_ignore_ascii_case(&character)
+                    } else {
+                        candidate == character
+                    }
+                })
+            }),
             Check::MultipleOf(_, _, _, _) => true, //later
             Check::SameAs(id) => {
                 if let Some(r) = &self.groups[*id] {
@@ -277,38 +241,60 @@ impl World {
                     false
                 }
             }
-        } {
+        }
+    }
+
+    fn consumed_length(
+        current_idx: usize,
+        check: &Check,
+        text: &str,
+        register_group: &mut [Option<usize>],
+        groups: &mut [Option<Range<usize>>],
+        time_same: &mut [usize],
+    ) -> usize {
+        match check {
+            Check::Start() | Check::End(_) | Check::LookAhead(_) => 0,
+            Check::StartGroup(id) => {
+                if let Some(id) = id {
+                    register_group[*id] = Some(current_idx);
+                }
+                0
+            }
+            Check::EndGroup(id, _) => {
+                if let Some(id) = id {
+                    groups[*id] = Some(register_group[*id].unwrap()..current_idx);
+                }
+                0
+            }
+            Check::Static(text) => text.len(),
+            Check::AnyOf(_) | Check::NoneOf(_) | Check::Dot => {
+                Self::char_at(text, current_idx).map_or(0, char::len_utf8)
+            }
+            Check::MultipleOf(_, same_id, _, _) => {
+                time_same[*same_id] += 1;
+                0
+            }
+            Check::SameAs(id) => groups[*id].as_ref().unwrap().len(),
+        }
+    }
+
+    fn next(mut self, text: &str) -> Option<Vec<Self>> {
+        let node_index = self.current_node.unwrap();
+        let check = &self.nodes[node_index].check;
+        if !self.matches_check(check, text) {
             return None;
         }
         let current_idx = self.current_idx
-            + match &current_node.check {
-                Check::Start() | Check::End(_) | Check::LookAhead(_) => 0,
-                Check::StartGroup(id) => {
-                    if let Some(id) = id {
-                        self.register_group[*id] = Some(self.current_idx);
-                    }
-                    0
-                }
-                Check::EndGroup(id, _) => {
-                    if let Some(id) = id {
-                        self.groups[*id] =
-                            Some(self.register_group[*id].unwrap()..self.current_idx);
-                    }
-                    0
-                }
-                Check::Static(text) => text.len(),
-                Check::AnyOf(_) | Check::NoneOf(_) | Check::Dot => text
-                    .get(self.current_idx..)
-                    .and_then(|remaining| remaining.chars().next())
-                    .map_or(0, char::len_utf8),
-                Check::MultipleOf(_, same_id, _, _) => {
-                    self.time_same[*same_id] += 1;
-                    0
-                }
-                Check::SameAs(id) => self.groups[*id].as_ref().unwrap().len(),
-            };
-        let mut nexts = current_node.nexts.clone();
-        if let Check::MultipleOf(id, same_id, range_inclusive, big_first) = &current_node.check {
+            + Self::consumed_length(
+                self.current_idx,
+                check,
+                text,
+                &mut self.register_group,
+                &mut self.groups,
+                &mut self.time_same,
+            );
+        let mut nexts = self.nodes[node_index].nexts.clone();
+        if let Check::MultipleOf(id, same_id, range_inclusive, big_first) = check {
             let time = self.time_same[*same_id];
             let max_repetitions = text
                 .chars()
@@ -360,7 +346,7 @@ impl World {
         push(nodes, of, id_to_add, &mut HashSet::new());
     }
 
-    fn repeat_start(nodes: &[Node], parent: usize) -> usize {
+    const fn repeat_start(nodes: &[Node], parent: usize) -> usize {
         match &nodes[parent].check {
             Check::EndGroup(_, start) => *start,
             _ => parent,
@@ -422,10 +408,110 @@ impl World {
             return;
         }
 
+        Self::construct_atom(
+            pattern,
+            nodes,
+            groups,
+            sames,
+            parents,
+            parent_push,
+            push_end,
+        );
+    }
+
+    fn construct_atom(
+        pattern: &str,
+        nodes: &mut Vec<Node>,
+        groups: &mut Vec<usize>,
+        sames: &mut usize,
+        parents: Vec<usize>,
+        parent_push: &mut impl FnMut(*mut Vec<Node>, usize),
+        push_end: bool,
+    ) {
+        match pattern.as_bytes() {
+            [b'(', ..] => Self::construct_group(
+                pattern,
+                nodes,
+                groups,
+                sames,
+                parents,
+                parent_push,
+                push_end,
+            ),
+            [b'[', ..] => Self::construct_character_class(
+                pattern,
+                nodes,
+                groups,
+                sames,
+                parents,
+                parent_push,
+                push_end,
+            ),
+            [b'.', ..] | [b'^', ..] | [b'$', ..] | [b'\\', b'/', ..] => {
+                Self::construct_simple_atom(
+                    pattern,
+                    nodes,
+                    groups,
+                    sames,
+                    parents,
+                    parent_push,
+                    push_end,
+                );
+            }
+            [b'?', ..] | [b'*', ..] | [b'+', ..] => Self::construct_quantifier(
+                pattern,
+                nodes,
+                groups,
+                sames,
+                parents,
+                parent_push,
+                push_end,
+            ),
+            [b'\\', c, ..] if !".*+?(){}[]|^$\\".as_bytes().contains(c) => {
+                Self::construct_escape(
+                    pattern,
+                    nodes,
+                    groups,
+                    sames,
+                    parents,
+                    parent_push,
+                    push_end,
+                );
+            }
+            [b'{', ..] => Self::construct_bounded_repetition(
+                pattern,
+                nodes,
+                groups,
+                sames,
+                parents,
+                parent_push,
+                push_end,
+            ),
+            _ => Self::construct_static(
+                pattern,
+                nodes,
+                groups,
+                sames,
+                parents,
+                parent_push,
+                push_end,
+            ),
+        }
+    }
+
+    fn construct_group(
+        pattern: &str,
+        nodes: &mut Vec<Node>,
+        groups: &mut Vec<usize>,
+        sames: &mut usize,
+        parents: Vec<usize>,
+        parent_push: &mut impl FnMut(*mut Vec<Node>, usize),
+        push_end: bool,
+    ) {
         match pattern.as_bytes() {
             [b'(', b'?', b'=', ..] => {
-                let end =
-                    get_end_of_group(pattern).expect("pattern not valid. end of assertion not found.");
+                let end = get_end_of_group(pattern)
+                    .expect("pattern not valid. end of assertion not found.");
                 let assertion = Rc::new(RedGex::new(&pattern[3..end]));
                 parent_push(
                     nodes,
@@ -452,8 +538,7 @@ impl World {
                     vec![],
                     false,
                 );
-
-                let end_id = Node::create_dont_append_parent(
+                let end_id = Node::create(
                     Check::EndGroup(None, id),
                     &pattern[(end + 1)..],
                     nodes,
@@ -470,7 +555,7 @@ impl World {
                 let end =
                     get_end_of_group(pattern).expect("pattern not valide. end of group not found.");
                 let gid = groups.len();
-                groups.push(usize::MAX); //allocate the location
+                groups.push(usize::MAX); // Reserve the index before parsing nested groups.
                 let id = Node::create(
                     Check::StartGroup(Some(gid)),
                     &pattern[1..end],
@@ -481,8 +566,7 @@ impl World {
                     false,
                 );
                 groups[gid] = id;
-
-                let end_id = Node::create_dont_append_parent(
+                let end_id = Node::create(
                     Check::EndGroup(Some(gid), id),
                     &pattern[(end + 1)..],
                     nodes,
@@ -494,6 +578,20 @@ impl World {
                 Self::push_to_leafs(nodes, id, end_id);
                 parent_push(nodes, id);
             }
+            _ => unreachable!(),
+        }
+    }
+
+    fn construct_character_class(
+        pattern: &str,
+        nodes: &mut Vec<Node>,
+        groups: &mut Vec<usize>,
+        sames: &mut usize,
+        parents: Vec<usize>,
+        parent_push: &mut impl FnMut(*mut Vec<Node>, usize),
+        push_end: bool,
+    ) {
+        match pattern.as_bytes() {
             [b'[', b'^', b']', ..] => parent_push(
                 nodes,
                 Node::create(
@@ -509,7 +607,6 @@ impl World {
             [b'[', b'^', ..] => {
                 let end =
                     get_end_of_any(pattern).expect("pattern not valide. end of any not found.");
-
                 parent_push(
                     nodes,
                     Node::create(
@@ -526,7 +623,6 @@ impl World {
             [b'[', ..] => {
                 let end =
                     get_end_of_any(pattern).expect("pattern not valide. end of any not found.");
-
                 parent_push(
                     nodes,
                     Node::create(
@@ -538,24 +634,48 @@ impl World {
                         parents,
                         push_end,
                     ),
-                )
+                );
             }
-            [b'.', ..] => parent_push(
-                nodes,
-                Node::create(
-                    Check::Dot,
-                    &pattern[1..],
-                    nodes,
-                    groups,
-                    sames,
-                    parents,
-                    push_end,
-                ),
-            ),
+            _ => unreachable!(),
+        }
+    }
+
+    fn construct_simple_atom(
+        pattern: &str,
+        nodes: &mut Vec<Node>,
+        groups: &mut Vec<usize>,
+        sames: &mut usize,
+        parents: Vec<usize>,
+        parent_push: &mut impl FnMut(*mut Vec<Node>, usize),
+        push_end: bool,
+    ) {
+        let (check, rest) = match pattern.as_bytes() {
+            [b'.', ..] => (Check::Dot, &pattern[1..]),
+            [b'^', ..] => (Check::Start(), &pattern[1..]),
+            [b'$', ..] => (Check::End(true), &pattern[1..]),
+            [b'\\', b'/', ..] => (Check::Static(Rc::from("/")), &pattern[2..]),
+            _ => unreachable!(),
+        };
+        parent_push(
+            nodes,
+            Node::create(check, rest, nodes, groups, sames, parents, push_end),
+        );
+    }
+
+    fn construct_quantifier(
+        pattern: &str,
+        nodes: &mut Vec<Node>,
+        groups: &mut Vec<usize>,
+        sames: &mut usize,
+        parents: Vec<usize>,
+        parent_push: &mut impl FnMut(*mut Vec<Node>, usize),
+        push_end: bool,
+    ) {
+        let parent = *parents.last().unwrap();
+        let atom_start = Self::repeat_start(nodes, parent);
+        match pattern.as_bytes() {
             [b'?', ..] => {
-                if let Check::MultipleOf(_, _, _, big_first) =
-                    &mut nodes[*parents.last().unwrap()].check
-                {
+                if let Check::MultipleOf(_, _, _, big_first) = &mut nodes[parent].check {
                     assert!(*big_first);
                     *big_first = false;
                     Self::sub_construct(
@@ -569,10 +689,9 @@ impl World {
                     );
                 } else {
                     let ggp = *parents.iter().nth_back(1).unwrap();
-                    let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
                     let same = *sames;
                     *sames += 1;
-                    let r = Node::create(
+                    let id = Node::create(
                         Check::MultipleOf(atom_start, same, 0..=1, true),
                         &pattern[1..],
                         nodes,
@@ -581,16 +700,15 @@ impl World {
                         parents,
                         push_end,
                     );
-                    nodes[ggp].nexts.push(r);
-                    parent_push(nodes, r)
+                    nodes[ggp].nexts.push(id);
+                    parent_push(nodes, id);
                 }
             }
             [b'*', ..] => {
                 let ggp = *parents.iter().nth_back(1).unwrap();
-                let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
                 let same = *sames;
                 *sames += 1;
-                let r = Node::create(
+                let id = Node::create(
                     Check::MultipleOf(atom_start, same, 0..=usize::MAX, true),
                     &pattern[1..],
                     nodes,
@@ -599,14 +717,13 @@ impl World {
                     parents,
                     push_end,
                 );
-                nodes[ggp].nexts.push(r);
-                parent_push(nodes, r)
+                nodes[ggp].nexts.push(id);
+                parent_push(nodes, id);
             }
             [b'+', ..] => {
-                let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
                 let same = *sames;
                 *sames += 1;
-                let r = Node::create(
+                let id = Node::create(
                     Check::MultipleOf(atom_start, same, 1..=usize::MAX, true),
                     &pattern[1..],
                     nodes,
@@ -615,36 +732,34 @@ impl World {
                     parents,
                     push_end,
                 );
-                parent_push(nodes, r)
+                parent_push(nodes, id);
             }
-            [b'^', ..] => parent_push(
+            _ => unreachable!(),
+        }
+    }
+
+    fn construct_escape(
+        pattern: &str,
+        nodes: &mut Vec<Node>,
+        groups: &mut Vec<usize>,
+        sames: &mut usize,
+        parents: Vec<usize>,
+        parent_push: &mut impl FnMut(*mut Vec<Node>, usize),
+        push_end: bool,
+    ) {
+        let c = pattern.chars().nth(1).unwrap();
+        if let Some(s) = PREFAB
+            .iter()
+            .find_map(|&(p, s)| p.eq_ignore_ascii_case(&c).then_some(s))
+        {
+            parent_push(
                 nodes,
                 Node::create(
-                    Check::Start(),
-                    &pattern[1..],
-                    nodes,
-                    groups,
-                    sames,
-                    parents,
-                    push_end,
-                ),
-            ),
-            [b'$', ..] => parent_push(
-                nodes,
-                Node::create(
-                    Check::End(true),
-                    &pattern[1..],
-                    nodes,
-                    groups,
-                    sames,
-                    parents,
-                    push_end,
-                ),
-            ),
-            [b'\\', b'/', ..] => parent_push(
-                nodes,
-                Node::create(
-                    Check::Static(Rc::from("/")),
+                    if c.to_ascii_lowercase() == c {
+                        Check::AnyOf(Rc::from(s))
+                    } else {
+                        Check::NoneOf(Rc::from(s))
+                    },
                     &pattern[2..],
                     nodes,
                     groups,
@@ -652,156 +767,150 @@ impl World {
                     parents,
                     push_end,
                 ),
-            ),
-            [b'\\', c, ..] if !".*+?(){}[]|^$\\".as_bytes().contains(c) => {
-                let c = pattern.chars().nth(1).unwrap();
-                if let Some(s) = PREFAB
-                    .iter()
-                    .find_map(|&(p, s)| p.eq_ignore_ascii_case(&c).then_some(s))
-                {
-                    parent_push(
-                        nodes,
-                        Node::create(
-                            if c.to_ascii_lowercase() == c {
-                                Check::AnyOf(Rc::from(s))
-                            } else {
-                                Check::NoneOf(Rc::from(s))
-                            },
-                            &pattern[2..],
-                            nodes,
-                            groups,
-                            sames,
-                            parents,
-                            push_end,
-                        ),
-                    )
-                } else if c.is_numeric() {
-                    let mut group = c.to_string();
-                    let mut pattern = &pattern[2..];
-                    while let Some(c) = pattern.chars().next()
-                        && c.is_numeric()
-                    {
-                        group.push(c);
-                        pattern = &pattern[1..];
-                    }
-                    *sames += 1;
-                    parent_push(
-                        nodes,
-                        Node::create(
-                            Check::SameAs(group.parse().unwrap()),
-                            pattern,
-                            nodes,
-                            groups,
-                            sames,
-                            parents,
-                            push_end,
-                        ),
-                    )
-                } else if c.is_ascii_punctuation() {
-                    parent_push(
-                        nodes,
-                        Node::create(
-                            Check::Static(Rc::from(c.to_string())),
-                            &pattern[2..],
-                            nodes,
-                            groups,
-                            sames,
-                            parents,
-                            push_end,
-                        ),
-                    )
-                } else {
-                    panic!("escape '{c}' not supported.");
-                }
+            );
+        } else if c.is_numeric() {
+            let mut group = c.to_string();
+            let mut rest = &pattern[2..];
+            while let Some(c) = rest.chars().next()
+                && c.is_numeric()
+            {
+                group.push(c);
+                rest = &rest[1..];
             }
-            [b'{', ..] => {
-                let end = pattern.find("}").unwrap();
-                let inner = &pattern[1..end];
-                if inner.contains(',') {
-                    let &[a, b] = &inner.split(',').collect::<Vec<&str>>()[..] else {
-                        panic!("MultipleOf {{}} format error");
-                    };
-                    let min = if a.is_empty() { 0 } else { a.parse().unwrap() };
-                    let max = if b.is_empty() {
-                        usize::MAX
-                    } else {
-                        b.parse().unwrap()
-                    };
-                    let ggp = if min == 0 {
-                        *parents.iter().nth_back(1).unwrap()
-                    } else {
-                        0
-                    };
-                    let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
-                    let same = *sames;
-                    *sames += 1;
-                    let r = Node::create(
-                        Check::MultipleOf(atom_start, same, min..=max, true),
-                        &pattern[(end + 1)..],
-                        nodes,
-                        groups,
-                        sames,
-                        parents,
-                        push_end,
-                    );
-                    if min == 0 {
-                        nodes[ggp].nexts.push(r);
-                    }
-                    parent_push(nodes, r)
-                } else {
-                    let amount = inner.parse().unwrap();
-                    let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
-                    let same = *sames;
-                    *sames += 1;
-                    assert!(amount > 0);
-                    parent_push(
-                        nodes,
-                        Node::create(
-                            Check::MultipleOf(atom_start, same, amount..=amount, true),
-                            &pattern[(end + 1)..],
-                            nodes,
-                            groups,
-                            sames,
-                            parents,
-                            push_end,
-                        ),
-                    )
-                }
-            }
-            _ => {
-                let end = get_end_of_static(pattern);
-                let mut escape = false;
-                parent_push(
+            *sames += 1;
+            parent_push(
+                nodes,
+                Node::create(
+                    Check::SameAs(group.parse().unwrap()),
+                    rest,
                     nodes,
-                    Node::create(
-                        Check::Static(Rc::from(
-                            pattern[..end]
-                                .chars()
-                                .filter(|c| {
-                                    if *c == '\\' {
-                                        if escape {
-                                            escape = false;
-                                            true
-                                        } else {
-                                            escape = true;
-                                            false
-                                        }
-                                    } else {
-                                        escape = false;
-                                        true
-                                    }
-                                })
-                                .collect::<String>(),
-                        )),
-                        &pattern[end..],
-                        nodes,
-                        groups,
-                        sames,
-                        parents,
-                        push_end,
-                    ),
-                )
-            }
+                    groups,
+                    sames,
+                    parents,
+                    push_end,
+                ),
+            );
+        } else if c.is_ascii_punctuation() {
+            parent_push(
+                nodes,
+                Node::create(
+                    Check::Static(Rc::from(c.to_string())),
+                    &pattern[2..],
+                    nodes,
+                    groups,
+                    sames,
+                    parents,
+                    push_end,
+                ),
+            );
+        } else {
+            panic!("escape '{c}' not supported.");
         }
+    }
+
+    fn construct_bounded_repetition(
+        pattern: &str,
+        nodes: &mut Vec<Node>,
+        groups: &mut Vec<usize>,
+        sames: &mut usize,
+        parents: Vec<usize>,
+        parent_push: &mut impl FnMut(*mut Vec<Node>, usize),
+        push_end: bool,
+    ) {
+        let end = pattern.find("}").unwrap();
+        let inner = &pattern[1..end];
+        if inner.contains(',') {
+            let &[a, b] = &inner.split(',').collect::<Vec<&str>>()[..] else {
+                panic!("MultipleOf {{}} format error");
+            };
+            let min = if a.is_empty() { 0 } else { a.parse().unwrap() };
+            let max = if b.is_empty() {
+                usize::MAX
+            } else {
+                b.parse().unwrap()
+            };
+            let ggp = if min == 0 {
+                *parents.iter().nth_back(1).unwrap()
+            } else {
+                0
+            };
+            let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
+            let same = *sames;
+            *sames += 1;
+            let id = Node::create(
+                Check::MultipleOf(atom_start, same, min..=max, true),
+                &pattern[(end + 1)..],
+                nodes,
+                groups,
+                sames,
+                parents,
+                push_end,
+            );
+            if min == 0 {
+                nodes[ggp].nexts.push(id);
+            }
+            parent_push(nodes, id);
+        } else {
+            let amount = inner.parse().unwrap();
+            let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
+            let same = *sames;
+            *sames += 1;
+            assert!(amount > 0);
+            parent_push(
+                nodes,
+                Node::create(
+                    Check::MultipleOf(atom_start, same, amount..=amount, true),
+                    &pattern[(end + 1)..],
+                    nodes,
+                    groups,
+                    sames,
+                    parents,
+                    push_end,
+                ),
+            );
+        }
+    }
+
+    fn construct_static(
+        pattern: &str,
+        nodes: &mut Vec<Node>,
+        groups: &mut Vec<usize>,
+        sames: &mut usize,
+        parents: Vec<usize>,
+        parent_push: &mut impl FnMut(*mut Vec<Node>, usize),
+        push_end: bool,
+    ) {
+        let end = get_end_of_static(pattern);
+        let mut escape = false;
+        parent_push(
+            nodes,
+            Node::create(
+                Check::Static(Rc::from(
+                    pattern[..end]
+                        .chars()
+                        .filter(|c| {
+                            if *c == '\\' {
+                                if escape {
+                                    escape = false;
+                                    true
+                                } else {
+                                    escape = true;
+                                    false
+                                }
+                            } else {
+                                escape = false;
+                                true
+                            }
+                        })
+                        .collect::<String>(),
+                )),
+                &pattern[end..],
+                nodes,
+                groups,
+                sames,
+                parents,
+                push_end,
+            ),
+        );
     }
 }
