@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     ops::{Range, RangeInclusive},
     rc::Rc,
 };
@@ -16,12 +16,14 @@ enum Check {
     Start(),
     End(bool),
 
-    StartGroup(usize),
-    EndGroup(usize),
+    LookAhead(Rc<RedGex>),
+    StartGroup(Option<usize>),
+    EndGroup(Option<usize>, usize),
 
     Static(Rc<str>),
     AnyOf(Rc<str>),
     NoneOf(Rc<str>),
+    Dot,
     MultipleOf(usize, usize, RangeInclusive<usize>, bool),
     SameAs(usize),
 }
@@ -66,7 +68,7 @@ impl Node {
         nodes: &mut Vec<Node>,
         groups: &mut Vec<usize>,
         sames: &mut usize,
-        parents: Vec<usize>,
+        mut parents: Vec<usize>,
         push_end: bool,
     ) -> usize {
         let id = nodes.len();
@@ -74,6 +76,7 @@ impl Node {
             check,
             nexts: Vec::new(),
         });
+        parents.push(id);
         World::sub_construct(
             pattern,
             nodes,
@@ -96,6 +99,9 @@ pub struct World {
     nodes: Rc<[Node]>,
     current_node: Option<usize>,
     time_same: Vec<usize>,
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
 }
 
 impl From<&RedGex> for World {
@@ -107,11 +113,46 @@ impl From<&RedGex> for World {
             nodes: value.nodes.clone(),
             current_node: Some(0),
             time_same: vec![0; value.time_same],
+            ignore_case: value.ignore_case,
+            multiline: value.multiline,
+            dot_all: value.dot_all,
         }
     }
 }
 
 impl World {
+    pub(crate) fn matches_at(regex: &RedGex, text: &str, index: usize) -> bool {
+        if index > text.len() || !text.is_char_boundary(index) {
+            return false;
+        }
+        let mut initial = World::from(regex);
+        initial.current_idx = index;
+        let mut pending = VecDeque::from([initial]);
+        let mut visited = HashSet::new();
+        while let Some(current) = pending.pop_front() {
+            let Some(node) = current.current_node else {
+                continue;
+            };
+            let key = (
+                node,
+                current.current_idx,
+                current.groups.clone(),
+                current.register_group.clone(),
+                current.time_same.clone(),
+            );
+            if !visited.insert(key) {
+                continue;
+            }
+            if matches!(current.nodes[node].check, Check::End(false)) {
+                return true;
+            }
+            if let Some(next) = current.next(text) {
+                pending.extend(next);
+            }
+        }
+        false
+    }
+
     pub gen fn all_matchs<'a>(redgex: &RedGex, text: &'a str) -> Vec<&'a str> {
         let mut futures = VecDeque::new();
         let mut i = 0;
@@ -120,7 +161,7 @@ impl World {
         loop {
             let current = if let Some(current) = futures.pop_front() {
                 current
-            } else if i < text.len() {
+            } else if i <= text.len() {
                 let mut w: World = redgex.into();
                 w.current_idx = i;
                 i += 1;
@@ -129,30 +170,35 @@ impl World {
                 break;
             };
 
+            if let Some(node) = current.current_node
+                && matches!(current.nodes[node].check, Check::End(false))
+            {
+                let r: Vec<&str> = current
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| redgex.visible_groups[*index])
+                    .map(|(_, group)| {
+                        if let Some(group) = group {
+                            &text[group.clone()]
+                        } else {
+                            &text[0..0]
+                        }
+                    })
+                    .collect();
+                if !res.contains(&r) {
+                    res.push(r.clone());
+                    yield r;
+                }
+                continue;
+            }
+
             if let Some(nexts) = current.next(text) {
                 let mut i = 0;
                 for next in nexts {
-                    if let Some(node) = next.current_node {
-                        if let Check::End(false) = next.nodes[node].check {
-                            let r: Vec<&str> = next
-                                .groups
-                                .iter()
-                                .map(|g| {
-                                    if let Some(g) = g {
-                                        &text[g.clone()]
-                                    } else {
-                                        &text[0..0]
-                                    }
-                                })
-                                .collect();
-                            if !res.contains(&r) {
-                                res.push(r.clone());
-                                yield r;
-                            }
-                        } else {
-                            futures.insert(i, next);
-                            i += 1;
-                        }
+                    if next.current_node.is_some() {
+                        futures.insert(i, next);
+                        i += 1;
                     }
                 }
             }
@@ -162,21 +208,65 @@ impl World {
     fn next(mut self, text: &str) -> Option<Vec<Self>> {
         let current_node = &self.nodes[self.current_node.unwrap()];
         if !match &current_node.check {
-            Check::Start() => self.current_idx == 0,
-            Check::End(end) => !end || self.current_idx == text.len(),
+            Check::Start() => {
+                self.current_idx == 0
+                    || (self.multiline
+                        && self.current_idx > 0
+                        && text[..self.current_idx].ends_with('\n'))
+            }
+            Check::End(end) => {
+                !end
+                    || self.current_idx == text.len()
+                    || (self.multiline
+                        && text
+                            .get(self.current_idx..)
+                            .is_some_and(|remaining| remaining.starts_with('\n')))
+            }
             Check::StartGroup(_) => true,
-            Check::EndGroup(id) => self.register_group[*id].is_some(),
+            Check::LookAhead(assertion) => assertion.matches_at(text, self.current_idx),
+            Check::Dot => text
+                .get(self.current_idx..)
+                .and_then(|remaining| remaining.chars().next())
+                .is_some_and(|character| {
+                    self.dot_all || !matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+                }),
+            Check::EndGroup(id, _) => id.is_none_or(|id| self.register_group[id].is_some()),
             Check::Static(check) => {
-                self.current_idx < text.len()
-                    && text[self.current_idx..].starts_with(check.as_ref())
+                text.get(self.current_idx..)
+                    .and_then(|remaining| remaining.get(..check.len()))
+                    .is_some_and(|actual| {
+                        if self.ignore_case {
+                            actual.eq_ignore_ascii_case(check)
+                        } else {
+                            actual == check.as_ref()
+                        }
+                    })
             }
             Check::AnyOf(poss) => {
-                self.current_idx < text.len()
-                    && poss.contains(&text[self.current_idx..=self.current_idx])
+                text.get(self.current_idx..)
+                    .and_then(|remaining| remaining.chars().next())
+                    .is_some_and(|character| {
+                        poss.chars().any(|candidate| {
+                            if self.ignore_case {
+                                candidate.eq_ignore_ascii_case(&character)
+                            } else {
+                                candidate == character
+                            }
+                        })
+                    })
             }
             Check::NoneOf(poss) => {
-                self.current_idx < text.len()
-                    && !poss.contains(&text[self.current_idx..=self.current_idx])
+                text.get(self.current_idx..)
+                    .and_then(|remaining| remaining.chars().next())
+                    .is_some_and(|character| {
+                        !poss.chars().any(|candidate| {
+                            if self.ignore_case {
+                                candidate.eq_ignore_ascii_case(&character)
+                            } else {
+                                candidate == character
+                            }
+                        })
+                    })
             }
             Check::MultipleOf(_, _, _, _) => true, //later
             Check::SameAs(id) => {
@@ -192,17 +282,25 @@ impl World {
         }
         let current_idx = self.current_idx
             + match &current_node.check {
-                Check::Start() | Check::End(_) => 0,
+                Check::Start() | Check::End(_) | Check::LookAhead(_) => 0,
                 Check::StartGroup(id) => {
-                    self.register_group[*id] = Some(self.current_idx);
+                    if let Some(id) = id {
+                        self.register_group[*id] = Some(self.current_idx);
+                    }
                     0
                 }
-                Check::EndGroup(id) => {
-                    self.groups[*id] = Some(self.register_group[*id].unwrap()..self.current_idx);
+                Check::EndGroup(id, _) => {
+                    if let Some(id) = id {
+                        self.groups[*id] =
+                            Some(self.register_group[*id].unwrap()..self.current_idx);
+                    }
                     0
                 }
                 Check::Static(text) => text.len(),
-                Check::AnyOf(_) | Check::NoneOf(_) => 1,
+                Check::AnyOf(_) | Check::NoneOf(_) | Check::Dot => text
+                    .get(self.current_idx..)
+                    .and_then(|remaining| remaining.chars().next())
+                    .map_or(0, char::len_utf8),
                 Check::MultipleOf(_, same_id, _, _) => {
                     self.time_same[*same_id] += 1;
                     0
@@ -212,6 +310,14 @@ impl World {
         let mut nexts = current_node.nexts.clone();
         if let Check::MultipleOf(id, same_id, range_inclusive, big_first) = &current_node.check {
             let time = self.time_same[*same_id];
+            let max_repetitions = text
+                .chars()
+                .count()
+                .saturating_add(*range_inclusive.start())
+                .saturating_add(1);
+            if time > max_repetitions {
+                return None;
+            }
             if time < *range_inclusive.start() {
                 nexts = vec![*id];
             } else if range_inclusive.contains(&time) {
@@ -237,16 +343,27 @@ impl World {
     }
 
     fn push_to_leafs(nodes: &mut [Node], of: usize, id_to_add: usize) {
-        if of == id_to_add {
-        } else if nodes[of].nexts.is_empty() {
-            nodes[of].nexts.push(id_to_add);
-        } else {
-            let nexts = nodes[of].nexts.clone();
-            let mut i = 0;
-            while i < nexts.len() {
-                World::push_to_leafs(nodes, nexts[i], id_to_add);
-                i += 1;
+        fn push(nodes: &mut [Node], of: usize, id_to_add: usize, visited: &mut HashSet<usize>) {
+            if of == id_to_add || !visited.insert(of) {
+                return;
             }
+            if nodes[of].nexts.is_empty() {
+                nodes[of].nexts.push(id_to_add);
+                return;
+            }
+            let nexts = nodes[of].nexts.clone();
+            for next in nexts {
+                push(nodes, next, id_to_add, visited);
+            }
+        }
+
+        push(nodes, of, id_to_add, &mut HashSet::new());
+    }
+
+    fn repeat_start(nodes: &[Node], parent: usize) -> usize {
+        match &nodes[parent].check {
+            Check::EndGroup(_, start) => *start,
+            _ => parent,
         }
     }
 
@@ -255,7 +372,7 @@ impl World {
         nodes: &mut Vec<Node>,
         groups: &mut Vec<usize>,
         sames: &mut usize,
-        mut parents: Vec<usize>,
+        parents: Vec<usize>,
         parent_push: &mut impl FnMut(*mut Vec<Node>, usize),
         push_end: bool,
     ) {
@@ -306,26 +423,38 @@ impl World {
         }
 
         match pattern.as_bytes() {
-            [b'(', b'?', ..] => panic!("none capturing group not supported."),
-            [b'(', ..] => {
+            [b'(', b'?', b'=', ..] => {
                 let end =
-                    get_end_of_group(pattern).expect("pattern not valide. end of group not found.");
-                let gid = groups.len();
-                groups.push(usize::MAX); //allocate the location
+                    get_end_of_group(pattern).expect("pattern not valid. end of assertion not found.");
+                let assertion = Rc::new(RedGex::new(&pattern[3..end]));
+                parent_push(
+                    nodes,
+                    Node::create(
+                        Check::LookAhead(assertion),
+                        &pattern[(end + 1)..],
+                        nodes,
+                        groups,
+                        sames,
+                        parents,
+                        push_end,
+                    ),
+                );
+            }
+            [b'(', b'?', b':', ..] => {
+                let end =
+                    get_end_of_group(pattern).expect("pattern not valid. end of group not found.");
                 let id = Node::create(
-                    Check::StartGroup(gid),
-                    &pattern[1..end],
+                    Check::StartGroup(None),
+                    &pattern[3..end],
                     nodes,
                     groups,
                     sames,
                     vec![],
                     false,
                 );
-                groups[gid] = id;
 
-                parents.push(id);
                 let end_id = Node::create_dont_append_parent(
-                    Check::EndGroup(gid),
+                    Check::EndGroup(None, id),
                     &pattern[(end + 1)..],
                     nodes,
                     groups,
@@ -336,6 +465,47 @@ impl World {
                 Self::push_to_leafs(nodes, id, end_id);
                 parent_push(nodes, id);
             }
+            [b'(', b'?', ..] => panic!("unsupported group syntax."),
+            [b'(', ..] => {
+                let end =
+                    get_end_of_group(pattern).expect("pattern not valide. end of group not found.");
+                let gid = groups.len();
+                groups.push(usize::MAX); //allocate the location
+                let id = Node::create(
+                    Check::StartGroup(Some(gid)),
+                    &pattern[1..end],
+                    nodes,
+                    groups,
+                    sames,
+                    vec![],
+                    false,
+                );
+                groups[gid] = id;
+
+                let end_id = Node::create_dont_append_parent(
+                    Check::EndGroup(Some(gid), id),
+                    &pattern[(end + 1)..],
+                    nodes,
+                    groups,
+                    sames,
+                    parents,
+                    push_end,
+                );
+                Self::push_to_leafs(nodes, id, end_id);
+                parent_push(nodes, id);
+            }
+            [b'[', b'^', b']', ..] => parent_push(
+                nodes,
+                Node::create(
+                    Check::Dot,
+                    &pattern[3..],
+                    nodes,
+                    groups,
+                    sames,
+                    parents,
+                    push_end,
+                ),
+            ),
             [b'[', b'^', ..] => {
                 let end =
                     get_end_of_any(pattern).expect("pattern not valide. end of any not found.");
@@ -373,7 +543,7 @@ impl World {
             [b'.', ..] => parent_push(
                 nodes,
                 Node::create(
-                    Check::NoneOf(Rc::from("")),
+                    Check::Dot,
                     &pattern[1..],
                     nodes,
                     groups,
@@ -399,10 +569,11 @@ impl World {
                     );
                 } else {
                     let ggp = *parents.iter().nth_back(1).unwrap();
+                    let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
                     let same = *sames;
                     *sames += 1;
                     let r = Node::create(
-                        Check::MultipleOf(*parents.last().unwrap(), same, 0..=1, true),
+                        Check::MultipleOf(atom_start, same, 0..=1, true),
                         &pattern[1..],
                         nodes,
                         groups,
@@ -416,10 +587,11 @@ impl World {
             }
             [b'*', ..] => {
                 let ggp = *parents.iter().nth_back(1).unwrap();
+                let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
                 let same = *sames;
                 *sames += 1;
                 let r = Node::create(
-                    Check::MultipleOf(*parents.last().unwrap(), same, 0..=usize::MAX, true),
+                    Check::MultipleOf(atom_start, same, 0..=usize::MAX, true),
                     &pattern[1..],
                     nodes,
                     groups,
@@ -431,10 +603,11 @@ impl World {
                 parent_push(nodes, r)
             }
             [b'+', ..] => {
+                let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
                 let same = *sames;
                 *sames += 1;
                 let r = Node::create(
-                    Check::MultipleOf(*parents.last().unwrap(), same, 1..=usize::MAX, true),
+                    Check::MultipleOf(atom_start, same, 1..=usize::MAX, true),
                     &pattern[1..],
                     nodes,
                     groups,
@@ -461,6 +634,18 @@ impl World {
                 Node::create(
                     Check::End(true),
                     &pattern[1..],
+                    nodes,
+                    groups,
+                    sames,
+                    parents,
+                    push_end,
+                ),
+            ),
+            [b'\\', b'/', ..] => parent_push(
+                nodes,
+                Node::create(
+                    Check::Static(Rc::from("/")),
+                    &pattern[2..],
                     nodes,
                     groups,
                     sames,
@@ -512,6 +697,19 @@ impl World {
                             push_end,
                         ),
                     )
+                } else if c.is_ascii_punctuation() {
+                    parent_push(
+                        nodes,
+                        Node::create(
+                            Check::Static(Rc::from(c.to_string())),
+                            &pattern[2..],
+                            nodes,
+                            groups,
+                            sames,
+                            parents,
+                            push_end,
+                        ),
+                    )
                 } else {
                     panic!("escape '{c}' not supported.");
                 }
@@ -534,10 +732,11 @@ impl World {
                     } else {
                         0
                     };
+                    let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
                     let same = *sames;
                     *sames += 1;
                     let r = Node::create(
-                        Check::MultipleOf(*parents.last().unwrap(), same, min..=max, true),
+                        Check::MultipleOf(atom_start, same, min..=max, true),
                         &pattern[(end + 1)..],
                         nodes,
                         groups,
@@ -551,18 +750,14 @@ impl World {
                     parent_push(nodes, r)
                 } else {
                     let amount = inner.parse().unwrap();
+                    let atom_start = Self::repeat_start(nodes, *parents.last().unwrap());
                     let same = *sames;
                     *sames += 1;
                     assert!(amount > 0);
                     parent_push(
                         nodes,
                         Node::create(
-                            Check::MultipleOf(
-                                *parents.last().unwrap(),
-                                same,
-                                amount..=amount,
-                                true,
-                            ),
+                            Check::MultipleOf(atom_start, same, amount..=amount, true),
                             &pattern[(end + 1)..],
                             nodes,
                             groups,

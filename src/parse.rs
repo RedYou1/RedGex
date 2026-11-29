@@ -104,6 +104,7 @@ const NUMS: &str = "0123456789";
 pub fn expand_any(text: &str) -> Rc<str> {
     let mut res = String::with_capacity(text.len());
     let mut escaped = false;
+    let mut escaped_hyphen = false;
     for c in text.chars() {
         if escaped {
             if let Some(p) = PREFAB
@@ -114,14 +115,23 @@ pub fn expand_any(text: &str) -> Rc<str> {
                     panic!("negative wildcard in [] not supported");
                 }
                 res += p;
+                escaped_hyphen = false;
             } else {
                 res.push(c);
+                escaped_hyphen = c == '-';
             }
             escaped = false;
         } else if c == '\\' {
             escaped = true;
-        } else if let Some(last) = res.chars().last()
+            escaped_hyphen = false;
+        } else if !escaped_hyphen
+            && let Some(last) = res.chars().last()
             && last == '-'
+            && res
+                .chars()
+                .rev()
+                .nth(1)
+                .is_some_and(|previous| previous != '-')
         {
             res.pop();
             let prev = res.pop().unwrap();
@@ -142,8 +152,10 @@ pub fn expand_any(text: &str) -> Rc<str> {
                 let e = p.find(c).unwrap();
                 res += &p[s..=e];
             }
+            escaped_hyphen = false;
         } else {
             res.push(c);
+            escaped_hyphen = false;
         }
     }
     Rc::from(res.as_str())
@@ -154,14 +166,12 @@ pub fn get_end_of_static(text: &str) -> usize {
     let mut escaped = false;
     for c in text.chars() {
         if escaped {
-            if PREFAB
-                .iter()
-                .find(|&(p, _)| c.eq_ignore_ascii_case(p))
-                .is_some()
+            if c.is_numeric()
+                || PREFAB
+                    .iter()
+                    .find(|&(p, _)| c.eq_ignore_ascii_case(p))
+                    .is_some()
             {
-                return res;
-            }
-            if c.is_numeric() {
                 return res - 1;
             }
             escaped = false;
